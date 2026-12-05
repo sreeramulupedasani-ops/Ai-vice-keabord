@@ -1,0 +1,381 @@
+package com.aivoice.keyboard
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.inputmethodservice.InputMethodService
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import java.util.concurrent.Executors
+
+// ==========================================
+// భాగం 1: యాప్ ఓపెన్ చేసినప్పుడు కనిపించే Setup స్క్రీన్
+// ==========================================
+class MainActivity : Activity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val prefs = getSharedPreferences("ai_kb_prefs", Context.MODE_PRIVATE)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(48, 72, 48, 48)
+        }
+
+        val title = TextView(this).apply {
+            text = "✨ AI Voice Keyboard Setup"
+            textSize = 22f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 32)
+        }
+
+        val apiKeyInput = EditText(this).apply {
+            hint = "Gemini API Key ఇక్కడ పేస్ట్ చేయండి"
+            setText(prefs.getString("gemini_api_key", ""))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(30, 30, 30, 30)
+        }
+
+        layout.addView(title)
+        layout.addView(apiKeyInput)
+
+        layout.addView(createBtn("1. API Key సేవ్ చేయండి", "#10B981") {
+            prefs.edit().putString("gemini_api_key", apiKeyInput.text.toString().trim()).apply()
+            Toast.makeText(this, "API Key సేవ్ అయింది!", Toast.LENGTH_SHORT).show()
+        })
+
+        layout.addView(createBtn("2. Mic Permission ఇవ్వండి", "#6366F1") {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+            } else {
+                Toast.makeText(this, "Mic Permission ఇప్పటికే ఉంది!", Toast.LENGTH_SHORT).show()
+            }
+        })
+
+        layout.addView(createBtn("3. ఫోన్ Settings లో కీబోర్డ్ ON చేయండి", "#F59E0B") {
+            startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+        })
+
+        layout.addView(createBtn("4. AI Keyboard సెలెక్ట్ చేయండి", "#0EA5E9") {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showInputMethodPicker()
+        })
+
+        setContentView(layout)
+    }
+
+    private fun createBtn(label: String, colorHex: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        setBackgroundColor(Color.parseColor(colorHex))
+        isAllCaps = false
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = 28 }
+        setOnClickListener { onClick() }
+    }
+}
+
+// ==========================================
+// భాగం 2: అసలైన కాంపాక్ట్ AI వాయిస్ కీబోర్డ్
+// ==========================================
+class AiVoiceKeyboardService : InputMethodService() {
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isListening = false
+    private var aiEnabled = true
+    private var langMode = "TE_EN"    // TE_TE, EN_TE, TE_EN, EN_EN
+    private var formatMode = "SIMPLE" // SIMPLE, FORMAL, EMAIL
+
+    private lateinit var statusTv: TextView
+    private lateinit var aiToggleBtn: Button
+    private lateinit var micBtn: Button
+    private val langButtons = mutableMapOf<String, Button>()
+    private val formatButtons = mutableMapOf<String, Button>()
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onCreateInputView(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(dp(6), dp(6), dp(6), dp(8))
+        }
+
+        // వరుస 1: Status + AI ON/OFF
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        statusTv = TextView(this).apply {
+            text = "✨ రెడీ — మైక్ నొక్కి మాట్లాడండి"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        aiToggleBtn = makeChip("✨ AI: ON", "#10B981") {
+            aiEnabled = !aiEnabled
+            updateStyles()
+            statusTv.text = if (aiEnabled) "✨ AI ఆన్ లో ఉంది" else "AI ఆఫ్ (డైరెక్ట్ వాయిస్)"
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28))
+        }
+        row1.addView(statusTv)
+        row1.addView(aiToggleBtn)
+
+        // వరుస 2: 4 భాషా బటన్లు
+        val row2 = makeRow(dp(5))
+        listOf("TE_TE" to "తె→తె", "EN_TE" to "EN→తె", "TE_EN" to "తె→EN", "EN_EN" to "EN→EN").forEach { (code, label) ->
+            val btn = makeChip(label, "#1E293B") {
+                langMode = code
+                updateStyles()
+            }
+            btn.layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(4) }
+            langButtons[code] = btn
+            row2.addView(btn)
+        }
+
+        // వరుస 3: 3 ఫార్మాట్ బటన్లు
+        val row3 = makeRow(dp(5))
+        listOf("SIMPLE" to "💬 Simple", "FORMAL" to "💼 Formal", "EMAIL" to "✉️ Email").forEach { (code, label) ->
+            val btn = makeChip(label, "#1E293B") {
+                formatMode = code
+                updateStyles()
+            }
+            btn.layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(4) }
+            formatButtons[code] = btn
+            row3.addView(btn)
+        }
+
+        // వరుస 4: 🌐 | ✨ AI | 🎙️ మాట్లాడండి | ⌫ | ↵
+        val row4 = makeRow(dp(6))
+        row4.addView(makeActionBtn("🌐", "#334155", 0.85f) {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+        })
+        row4.addView(makeActionBtn("✨ AI", "#7C3AED", 1.1f) { fixExistingText() })
+        micBtn = makeActionBtn("🎙️ మాట్లాడండి", "#2563EB", 2.2f) { toggleVoice() }
+        row4.addView(micBtn)
+        row4.addView(makeActionBtn("⌫", "#334155", 0.9f) {
+            currentInputConnection?.deleteSurroundingText(1, 0)
+        })
+        row4.addView(makeActionBtn("↵", "#059669", 0.9f) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+        })
+
+        root.addView(row1)
+        root.addView(row2)
+        root.addView(row3)
+        root.addView(row4)
+
+        updateStyles()
+        return root
+    }
+
+    private fun toggleVoice() {
+        if (isListening) {
+            speechRecognizer?.stopListening()
+            isListening = false
+            micBtn.text = "🎙️ మాట్లాడండి"
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            statusTv.text = "⚠️ ఈ ఫోన్‌లో Voice Recognition లేదు"
+            return
+        }
+
+        speechRecognizer?.destroy()
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isListening = true
+                    micBtn.text = "🛑 ఆపండి..."
+                    statusTv.text = "🎙️ వింటున్నాను... మాట్లాడండి"
+                }
+
+                override fun onResults(results: Bundle?) {
+                    isListening = false
+                    micBtn.text = "🎙️ మాట్లాడండి"
+                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    if (!spoken.isNullOrBlank()) {
+                        if (aiEnabled) processWithGemini(spoken, 0)
+                        else {
+                            currentInputConnection?.commitText("$spoken ", 1)
+                            statusTv.text = "✅ టైప్ అయింది"
+                        }
+                    }
+                }
+
+                override fun onError(error: Int) {
+                    isListening = false
+                    micBtn.text = "🎙️ మాట్లాడండి"
+                    statusTv.text = if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
+                        "⚠️ యాప్ ఓపెన్ చేసి Mic Permission ఇవ్వండి"
+                    else "⚠️ మళ్ళీ ప్రయత్నించండి (Error $error)"
+                }
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() { statusTv.text = "⏳ ప్రాసెస్ అవుతోంది..." }
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+
+        val inputLang = if (langMode == "TE_TE" || langMode == "TE_EN") "te-IN" else "en-IN"
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, inputLang)
+        }
+        speechRecognizer?.startListening(intent)
+    }
+
+    private fun fixExistingText() {
+        val textBefore = currentInputConnection?.getTextBeforeCursor(500, 0)?.toString()?.trim()
+        if (textBefore.isNullOrEmpty()) {
+            statusTv.text = "⚠️ సరిచేయడానికి ముందు టెక్స్ట్ టైప్ చేయండి"
+            return
+        }
+        processWithGemini(textBefore, textBefore.length)
+    }
+
+    private fun processWithGemini(inputText: String, replaceCount: Int) {
+        val apiKey = getSharedPreferences("ai_kb_prefs", Context.MODE_PRIVATE)
+            .getString("gemini_api_key", "")?.trim().orEmpty()
+
+        if (apiKey.isEmpty()) {
+            statusTv.text = "⚠️ ముందుగా యాప్‌లో Gemini API Key సేవ్ చేయండి"
+            return
+        }
+
+        statusTv.text = "⚡ AI సరిచేస్తోంది..."
+        val startTime = System.currentTimeMillis()
+
+        executor.execute {
+            try {
+                val langRule = when (langMode) {
+                    "TE_TE" -> "Fix all spelling/grammar mistakes and output in clean natural Telugu script."
+                    "EN_TE" -> "Translate and fix mistakes into clean natural Telugu script."
+                    "TE_EN" -> "Translate Telugu/Tenglish into accurate, natural English."
+                    else -> "Fix all spelling, grammar, and phrasing mistakes in natural English."
+                }
+                val styleRule = when (formatMode) {
+                    "FORMAL" -> "Use polite, professional office tone."
+                    "EMAIL" -> "Format as a short professional email with Subject line."
+                    else -> "Keep it simple, clear, and concise for daily office chat."
+                }
+
+                val prompt = "$langRule $styleRule Return ONLY the final text with no quotes or extra notes.\nInput: $inputText"
+                val body = JSONObject().put(
+                    "contents",
+                    JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt))))
+                )
+
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 10000
+                    readTimeout = 15000
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+                val output = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    .getJSONArray("candidates").getJSONObject(0)
+                    .getJSONObject("content").getJSONArray("parts")
+                    .getJSONObject(0).getString("text").trim()
+
+                val elapsed = (System.currentTimeMillis() - startTime) / 1000.0
+                mainHandler.post {
+                    if (replaceCount > 0) currentInputConnection?.deleteSurroundingText(replaceCount, 0)
+                    currentInputConnection?.commitText(output, 1)
+                    statusTv.text = "✅ పూర్తయింది (${String.format(Locale.US, "%.1f", elapsed)}s)"
+                }
+            } catch (e: Exception) {
+                mainHandler.post { statusTv.text = "⚠️ ఇంటర్నెట్ లేదా API Key చెక్ చేయండి" }
+            }
+        }
+    }
+
+    private fun updateStyles() {
+        aiToggleBtn.text = if (aiEnabled) "✨ AI: ON" else "AI: OFF"
+        aiToggleBtn.background = roundedBg(if (aiEnabled) "#10B981" else "#475569", 8)
+        langButtons.forEach { (code, btn) -> btn.background = roundedBg(if (code == langMode) "#2563EB" else "#1E293B", 8) }
+        formatButtons.forEach { (code, btn) -> btn.background = roundedBg(if (code == formatMode) "#0EA5E9" else "#1E293B", 8) }
+    }
+
+    private fun makeRow(topMarginPx: Int) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = topMarginPx }
+    }
+
+    private fun makeChip(label: String, bgHex: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        setPadding(dp(6), 0, dp(6), 0)
+        background = roundedBg(bgHex, 8)
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeActionBtn(label: String, bgHex: String, weight: Float, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setPadding(dp(4), 0, dp(4), 0)
+        background = roundedBg(bgHex, 10)
+        layoutParams = LinearLayout.LayoutParams(0, dp(42), weight).apply { marginEnd = dp(4) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun roundedBg(hex: String, radiusDp: Int) = GradientDrawable().apply {
+        setColor(Color.parseColor(hex))
+        cornerRadius = dp(radiusDp).toFloat()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    override fun onDestroy() {
+        speechRecognizer?.destroy()
+        executor.shutdown()
+        super.onDestroy()
+    }
+}
